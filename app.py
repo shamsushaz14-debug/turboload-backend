@@ -6,7 +6,8 @@ import shutil
 import sqlite3
 import threading
 import subprocess
-from urllib.parse import urlparse
+import urllib.request
+from urllib.parse import urlparse, parse_qs
 from flask import Flask, request, jsonify, send_file
 from flask_cors import CORS
 
@@ -24,6 +25,20 @@ active_processes = {}
 cancel_flags = {}
 db_lock = threading.Lock()
 pot_server_ready = False
+
+PIPED_INSTANCES = [
+    "https://pipedapi.kavin.rocks",
+    "https://pipedapi.adminforge.de",
+    "https://api.piped.yt",
+    "https://pipedapi.ducks.party",
+]
+
+INVIDIOUS_INSTANCES = [
+    "https://inv.nadeko.net",
+    "https://invidious.nerdvpn.de",
+    "https://yewtu.be",
+    "https://invidious.jing.rocks",
+]
 
 
 def start_pot_server():
@@ -72,8 +87,164 @@ def get_yt_args(url):
         if cpath:
             args += ["--cookies", cpath]
         else:
-            args += ["--extractor-args", "youtube:player_client=mweb,tv_embedded,web"]
+            args += ["--extractor-args", "youtube:player_client=android_vr,mweb,tv_embedded"]
     return args
+
+
+def extract_yt_id(url):
+    m = re.search(r"(?:v=|youtu\.be/|shorts/|embed/)([A-Za-z0-9_-]{11})", url or "")
+    if m:
+        return m.group(1)
+    qs = parse_qs(urlparse(url or "").query)
+    if "v" in qs and qs["v"]:
+        return qs["v"][0][:11]
+    return None
+
+
+def safe_filename(name):
+    cleaned = re.sub(r'[\\/*?:"<>|\r\n]+', "", (name or "YouTube_Video")).strip()
+    return (cleaned[:75] or "YouTube_Video")
+
+
+def fetch_json(url, timeout=10):
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+
+def pick_max_height(quality):
+    if quality == "1080":
+        return 1080
+    if quality == "720":
+        return 720
+    if quality == "480":
+        return 480
+    return 2160
+
+
+def get_yt_streams_from_mirrors(video_id, quality):
+    max_h = pick_max_height(quality)
+
+    # 1. Try Piped API instances
+    for base in PIPED_INSTANCES:
+        try:
+            data = fetch_json(f"{base}/streams/{video_id}", timeout=10)
+            title = data.get("title") or f"YouTube_{video_id}"
+            audio_streams = [s for s in (data.get("audioStreams") or []) if s.get("url")]
+            video_streams = [s for s in (data.get("videoStreams") or []) if s.get("url")]
+
+            best_audio = max(audio_streams, key=lambda x: x.get("bitrate") or 0, default=None)
+
+            if quality == "audio" and best_audio:
+                return title, None, best_audio["url"]
+
+            # Prefer video-only + audio merge for HD, or muxed stream if available
+            valid_vids = [v for v in video_streams if (v.get("height") or 0) <= max_h]
+            if not valid_vids:
+                valid_vids = video_streams
+
+            if valid_vids:
+                best_vid = max(valid_vids, key=lambda x: (x.get("height") or 0, x.get("bitrate") or 0))
+                if best_vid.get("videoOnly") and best_audio:
+                    return title, best_vid["url"], best_audio["url"]
+                return title, best_vid["url"], None
+        except Exception:
+            continue
+
+    # 2. Try Invidious API instances
+    for base in INVIDIOUS_INSTANCES:
+        try:
+            data = fetch_json(f"{base}/api/v1/videos/{video_id}", timeout=10)
+            title = data.get("title") or f"YouTube_{video_id}"
+            adaptive = data.get("adaptiveFormats") or []
+            muxed = data.get("formatStreams") or []
+
+            audios = [a for a in adaptive if (a.get("type") or "").startswith("audio/") and a.get("url")]
+            best_audio = max(audios, key=lambda x: int(x.get("bitrate") or 0), default=None)
+
+            if quality == "audio" and best_audio:
+                return title, None, best_audio["url"]
+
+            def get_h(item):
+                m = re.search(r"(\d+)p", str(item.get("qualityLabel") or item.get("resolution") or ""))
+                return int(m.group(1)) if m else 0
+
+            vids = [v for v in adaptive if (v.get("type") or "").startswith("video/") and v.get("url") and get_h(v) <= max_h]
+            if vids and best_audio:
+                best_vid = max(vids, key=lambda x: (get_h(x), int(x.get("bitrate") or 0)))
+                return title, best_vid["url"], best_audio["url"]
+
+            if muxed:
+                valid_m = [v for v in muxed if v.get("url") and get_h(v) <= max_h] or [v for v in muxed if v.get("url")]
+                if valid_m:
+                    best_m = max(valid_m, key=get_h)
+                    return title, best_m["url"], None
+        except Exception:
+            continue
+
+    return None, None, None
+
+
+def fallback_youtube_download(task_id, url, quality):
+    video_id = extract_yt_id(url)
+    if not video_id:
+        return False, "Invalid YouTube URL"
+
+    update_task(task_id, status="FETCHING", title="Bypassing YouTube block...", progress=10)
+    title, v_url, a_url = get_yt_streams_from_mirrors(video_id, quality)
+
+    if not v_url and not a_url:
+        return False, "Mirror bypass busy — try again in a moment"
+
+    safe_title = safe_filename(title)
+    ext = "mp3" if quality == "audio" else "mp4"
+    out_path = os.path.join(DOWNLOAD_DIR, f"{safe_title} [{video_id}].{ext}")
+
+    update_task(task_id, status="DOWNLOADING", title=safe_title, progress=35)
+
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    if quality == "audio" and a_url:
+        cmd += ["-i", a_url, "-vn", "-c:a", "libmp3lame", "-q:a", "2", out_path]
+    elif v_url and a_url:
+        cmd += ["-i", v_url, "-i", a_url, "-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart", out_path]
+    else:
+        cmd += ["-i", v_url, "-c", "copy", "-movflags", "+faststart", out_path]
+
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        active_processes[task_id] = proc
+        _, err_out = proc.communicate(timeout=300)
+        active_processes.pop(task_id, None)
+
+        flag = cancel_flags.pop(task_id, None)
+        if flag == "CANCELLED":
+            return False, "Cancelled by user"
+
+        if proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 1000:
+            fname = os.path.basename(out_path)
+            fsize = os.path.getsize(out_path)
+            update_task(
+                task_id,
+                status="COMPLETED",
+                title=safe_title,
+                filename=fname,
+                filepath=out_path,
+                category="AUDIO" if quality == "audio" else "VIDEO",
+                progress=100,
+                downloaded_bytes=fsize,
+                total_bytes=fsize,
+                speed=0,
+                eta=0,
+                error=""
+            )
+            return True, ""
+        return False, (err_out or "FFmpeg mirror download failed")[:160]
+    except Exception as e:
+        active_processes.pop(task_id, None)
+        return False, str(e)[:160]
 
 
 def clean_error(err_line):
@@ -181,6 +352,7 @@ def run_download(task_id):
 
     url = task["url"]
     quality = task["quality"] or "best"
+    platform = task["platform"] or detect_platform(url)
     cancel_flags[task_id] = None
     update_task(task_id, status="FETCHING", error="", speed=0, eta=0)
 
@@ -285,14 +457,22 @@ def run_download(task_id):
                 eta=0,
                 error=""
             )
-        else:
-            update_task(
-                task_id,
-                status="FAILED",
-                speed=0,
-                eta=0,
-                error=clean_error(last_err)
-            )
+            return
+
+        # Smart Fallback: If YouTube fails (bot check / IP block), switch to Mirror Bypass Engine
+        if platform == "YouTube":
+            ok, fb_err = fallback_youtube_download(task_id, url, quality)
+            if ok:
+                return
+            last_err = fb_err or last_err
+
+        update_task(
+            task_id,
+            status="FAILED",
+            speed=0,
+            eta=0,
+            error=clean_error(last_err)
+        )
     except Exception as e:
         active_processes.pop(task_id, None)
         cancel_flags.pop(task_id, None)
@@ -304,7 +484,8 @@ def health():
     return jsonify({
         "status": "ok",
         "app": "TurboLoad Cloud Engine",
-        "pot_server": pot_server_ready
+        "pot_server": pot_server_ready,
+        "smart_yt_bypass": True
     })
 
 

@@ -17,11 +17,37 @@ BASE_DIR = os.getcwd()
 DOWNLOAD_DIR = os.path.join(BASE_DIR, "downloads")
 DB_PATH = os.path.join(BASE_DIR, "turboload.db")
 COOKIE_FILE = "/tmp/cookies.txt"
+POT_SERVER_SCRIPT = "/opt/bgutil/server/build/main.js"
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
 active_processes = {}
 cancel_flags = {}
 db_lock = threading.Lock()
+pot_server_ready = False
+
+
+def start_pot_server():
+    global pot_server_ready
+    if not os.path.exists(POT_SERVER_SCRIPT):
+        return
+    server_dir = os.path.dirname(os.path.dirname(POT_SERVER_SCRIPT))
+    while True:
+        try:
+            proc = subprocess.Popen(
+                ["node", POT_SERVER_SCRIPT],
+                cwd=server_dir,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL
+            )
+            pot_server_ready = True
+            proc.wait()
+        except Exception:
+            pass
+        pot_server_ready = False
+        time.sleep(5)
+
+
+threading.Thread(target=start_pot_server, daemon=True).start()
 
 
 def get_cookie_path():
@@ -38,11 +64,15 @@ def get_cookie_path():
 def get_yt_args(url):
     u = (url or "").lower()
     args = []
-    cpath = get_cookie_path()
-    if cpath:
-        args += ["--cookies", cpath]
-    elif "youtube.com" in u or "youtu.be" in u:
-        args += ["--extractor-args", "youtube:player_client=android_vr,tv_embedded,ios,web"]
+    if "youtube.com" in u or "youtu.be" in u:
+        args += ["--js-runtimes", "node"]
+        if pot_server_ready:
+            args += ["--extractor-args", "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416"]
+        cpath = get_cookie_path()
+        if cpath:
+            args += ["--cookies", cpath]
+        else:
+            args += ["--extractor-args", "youtube:player_client=mweb,tv_embedded,web"]
     return args
 
 
@@ -271,7 +301,11 @@ def run_download(task_id):
 
 @app.route("/", methods=["GET"])
 def health():
-    return jsonify({"status": "ok", "app": "TurboLoad Cloud Engine"})
+    return jsonify({
+        "status": "ok",
+        "app": "TurboLoad Cloud Engine",
+        "pot_server": pot_server_ready
+    })
 
 
 @app.route("/api/dashboard", methods=["GET"])
@@ -477,7 +511,12 @@ def api_move():
 @app.route("/api/update-engine", methods=["POST"])
 def api_update_engine():
     try:
-        res = subprocess.run(["pip", "install", "-U", "yt-dlp"], capture_output=True, text=True, timeout=180)
+        res = subprocess.run(
+            ["pip", "install", "-U", "yt-dlp[default]", "bgutil-ytdlp-pot-provider"],
+            capture_output=True,
+            text=True,
+            timeout=180
+        )
         ver = subprocess.run(["yt-dlp", "--version"], capture_output=True, text=True).stdout.strip()
         if res.returncode == 0:
             return jsonify({"ok": True, "version": ver, "message": f"yt-dlp updated ({ver})"})

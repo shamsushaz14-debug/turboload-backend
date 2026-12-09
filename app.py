@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import time
 import shutil
@@ -15,11 +16,39 @@ CORS(app, resources={r"/*": {"origins": "*"}})
 BASE_DIR = os.getcwd()
 DOWNLOAD_DIR = os.path.join(BASE_DIR, "downloads")
 DB_PATH = os.path.join(BASE_DIR, "turboload.db")
+COOKIE_FILE = "/tmp/cookies.txt"
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
 active_processes = {}
 cancel_flags = {}
 db_lock = threading.Lock()
+
+
+def get_cookie_path():
+    raw_cookies = os.environ.get("YOUTUBE_COOKIES", "").strip()
+    if raw_cookies:
+        with open(COOKIE_FILE, "w", encoding="utf-8") as f:
+            f.write(raw_cookies)
+        return COOKIE_FILE
+    if os.path.exists(COOKIE_FILE):
+        return COOKIE_FILE
+    return None
+
+
+def get_yt_args(url):
+    u = (url or "").lower()
+    args = []
+    cpath = get_cookie_path()
+    if cpath:
+        args += ["--cookies", cpath]
+    elif "youtube.com" in u or "youtu.be" in u:
+        args += ["--extractor-args", "youtube:player_client=android_vr,tv_embedded,ios,web"]
+    return args
+
+
+def clean_error(err_line):
+    msg = re.sub(r"^ERROR:\s*(\[[^\]]+\]\s*[^:]+:\s*)?", "", (err_line or "").strip())
+    return msg[:180] or "Download failed"
 
 
 def get_db():
@@ -136,7 +165,7 @@ def run_download(task_id):
         "download:PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s",
         "--print", "after_move:FINAL_PATH|%(filepath)s",
         "-o", out_template,
-    ]
+    ] + get_yt_args(url)
 
     if quality == "audio":
         cmd += ["-x", "--audio-format", "mp3", "--audio-quality", "0"]
@@ -232,7 +261,7 @@ def run_download(task_id):
                 status="FAILED",
                 speed=0,
                 eta=0,
-                error=last_err[:180] or "Download failed"
+                error=clean_error(last_err)
             )
     except Exception as e:
         active_processes.pop(task_id, None)
@@ -301,10 +330,8 @@ def api_preview():
     if not url:
         return jsonify({"ok": False, "error": "URL required"}), 400
     try:
-        res = subprocess.run(
-            ["yt-dlp", "-J", "--no-playlist", "--no-warnings", "--skip-download", url],
-            capture_output=True, text=True, timeout=25
-        )
+        cmd = ["yt-dlp", "-J", "--no-playlist", "--no-warnings", "--skip-download"] + get_yt_args(url) + [url]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
         if res.returncode != 0 or not res.stdout.strip():
             return jsonify({"ok": False, "error": "Preview unavailable"}), 404
         info = json.loads(res.stdout)

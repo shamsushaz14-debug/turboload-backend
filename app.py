@@ -19,6 +19,10 @@ DOWNLOAD_DIR = os.path.join(BASE_DIR, "downloads")
 DB_PATH = os.path.join(BASE_DIR, "turboload.db")
 COOKIE_FILE = "/tmp/cookies.txt"
 POT_SERVER_SCRIPT = "/opt/bgutil/server/build/main.js"
+CF_YT_RELAY_URL = os.environ.get(
+    "CF_YT_RELAY_URL",
+    "https://yt-relay-test.shamsushaz14.workers.dev"
+).rstrip("/")
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
 active_processes = {}
@@ -26,29 +30,7 @@ cancel_flags = {}
 db_lock = threading.Lock()
 pot_server_ready = False
 
-YT_CLIENTS = [
-    "android_vr",
-    "tv_embedded",
-    "mweb",
-    "web_safari",
-    "ios",
-]
-
-PIPED_INSTANCES = [
-    "https://pipedapi.kavin.rocks",
-    "https://pipedapi.adminforge.de",
-    "https://api.piped.yt",
-    "https://pipedapi.ducks.party",
-    "https://piped-api.lunar.icu",
-]
-
-INVIDIOUS_INSTANCES = [
-    "https://inv.nadeko.net",
-    "https://invidious.nerdvpn.de",
-    "https://yewtu.be",
-    "https://invidious.jing.rocks",
-    "https://iv.datura.network",
-]
+YT_CLIENTS = ["android_vr", "tv_embedded", "mweb"]
 
 
 def start_pot_server():
@@ -102,7 +84,7 @@ def get_yt_args(url, client=None):
 
 
 def extract_yt_id(url):
-    m = re.search(r"(?:v=|youtu\.be/|shorts/|embed/)([A-Za-z0-9_-]{11})", url or "")
+    m = re.search(r"(?:v=|youtu\.be/|shorts/|embed/|live/)([A-Za-z0-9_-]{11})", url or "")
     if m:
         return m.group(1)
     qs = parse_qs(urlparse(url or "").query)
@@ -113,16 +95,13 @@ def extract_yt_id(url):
 
 def safe_filename(name):
     cleaned = re.sub(r'[\\/*?:"<>|\r\n]+', "", (name or "YouTube_Video")).strip()
-    return (cleaned[:75] or "YouTube_Video")
+    return cleaned[:75] or "YouTube_Video"
 
 
-def fetch_json(url, timeout=8):
+def fetch_json(url, timeout=15):
     req = urllib.request.Request(
         url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36",
-            "Accept": "application/json",
-        }
+        headers={"User-Agent": "TurboLoad/1.0", "Accept": "application/json"}
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", errors="ignore"))
@@ -138,128 +117,136 @@ def pick_max_height(quality):
     return 1080
 
 
-def get_yt_streams_from_mirrors(video_id, quality):
-    max_h = pick_max_height(quality)
+def run_ffmpeg_with_progress(task_id, cmd, duration, est_bytes, out_path):
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1
+    )
+    active_processes[task_id] = proc
+    last_err = ""
+    last_update = 0.0
 
-    for base in PIPED_INSTANCES:
-        try:
-            data = fetch_json(f"{base}/streams/{video_id}", timeout=8)
-            title = data.get("title") or f"YouTube_{video_id}"
-            audio_streams = [s for s in (data.get("audioStreams") or []) if s.get("url")]
-            video_streams = [s for s in (data.get("videoStreams") or []) if s.get("url")]
-
-            best_audio = max(audio_streams, key=lambda x: x.get("bitrate") or 0, default=None)
-
-            if quality == "audio" and best_audio:
-                return title, None, best_audio["url"]
-
-            valid_vids = [v for v in video_streams if (v.get("height") or 0) <= max_h] or video_streams
-            if valid_vids:
-                # Prefer non-videoOnly (muxed) first for faster, cleaner cloud download
-                muxed_vids = [v for v in valid_vids if not v.get("videoOnly")]
-                if muxed_vids:
-                    best_m = max(muxed_vids, key=lambda x: x.get("height") or 0)
-                    return title, best_m["url"], None
-                best_vid = max(valid_vids, key=lambda x: (x.get("height") or 0, x.get("bitrate") or 0))
-                if best_vid.get("videoOnly") and best_audio:
-                    return title, best_vid["url"], best_audio["url"]
-                return title, best_vid["url"], None
-        except Exception:
+    for raw in proc.stdout:
+        line = raw.strip()
+        if not line:
             continue
+        if line.startswith("out_time_us="):
+            now = time.time()
+            if now - last_update >= 0.7:
+                last_update = now
+                try:
+                    us = int(line.split("=", 1)[1])
+                    pct = round(min((us / 1_000_000.0) / duration * 100.0, 99.0), 1) if duration > 0 else 45.0
+                    cur_bytes = os.path.getsize(out_path) if os.path.exists(out_path) else 0
+                    update_task(
+                        task_id,
+                        status="DOWNLOADING",
+                        progress=max(pct, 5.0),
+                        downloaded_bytes=cur_bytes,
+                        total_bytes=max(est_bytes, cur_bytes)
+                    )
+                except Exception:
+                    pass
+        elif not any(line.startswith(k) for k in ("frame=", "fps=", "stream_", "bitrate=", "total_size=", "out_time", "dup_frames=", "drop_frames=", "speed=", "progress=")):
+            last_err = line
 
-    for base in INVIDIOUS_INSTANCES:
-        try:
-            data = fetch_json(f"{base}/api/v1/videos/{video_id}", timeout=8)
-            title = data.get("title") or f"YouTube_{video_id}"
-            adaptive = data.get("adaptiveFormats") or []
-            muxed = data.get("formatStreams") or []
+    proc.wait()
+    active_processes.pop(task_id, None)
 
-            audios = [a for a in adaptive if (a.get("type") or "").startswith("audio/") and a.get("url")]
-            best_audio = max(audios, key=lambda x: int(x.get("bitrate") or 0), default=None)
+    flag = cancel_flags.pop(task_id, None)
+    if flag:
+        return "STOPPED", flag, ""
 
-            if quality == "audio" and best_audio:
-                return title, None, best_audio["url"]
-
-            def get_h(item):
-                m = re.search(r"(\d+)p", str(item.get("qualityLabel") or item.get("resolution") or ""))
-                return int(m.group(1)) if m else 0
-
-            if muxed:
-                valid_m = [v for v in muxed if v.get("url") and get_h(v) <= max_h] or [v for v in muxed if v.get("url")]
-                if valid_m:
-                    best_m = max(valid_m, key=get_h)
-                    return title, best_m["url"], None
-
-            vids = [v for v in adaptive if (v.get("type") or "").startswith("video/") and v.get("url") and get_h(v) <= max_h]
-            if vids and best_audio:
-                best_vid = max(vids, key=lambda x: (get_h(x), int(x.get("bitrate") or 0)))
-                return title, best_vid["url"], best_audio["url"]
-        except Exception:
-            continue
-
-    return None, None, None
+    if proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 1000:
+        return "OK", "", ""
+    return "FAIL", "", last_err or "Cloudflare relay merge failed"
 
 
-def fallback_youtube_download(task_id, url, quality):
+def cf_worker_youtube_download(task_id, url, quality):
+    if not CF_YT_RELAY_URL:
+        return "FAIL", "", "Relay URL not configured"
+
     video_id = extract_yt_id(url)
     if not video_id:
-        return False, "Invalid YouTube URL"
+        return "FAIL", "", "Invalid YouTube URL"
 
-    update_task(task_id, status="FETCHING", title="Trying alternate YouTube route...", progress=20)
-    title, v_url, a_url = get_yt_streams_from_mirrors(video_id, quality)
-
-    if not v_url and not a_url:
-        return False, "YouTube blocked cloud server (add cookies for 100% reliability)"
-
-    safe_title = safe_filename(title)
-    ext = "mp3" if quality == "audio" else "mp4"
-    out_path = os.path.join(DOWNLOAD_DIR, f"{safe_title} [{video_id}].{ext}")
-
-    update_task(task_id, status="DOWNLOADING", title=safe_title, progress=40)
-
-    cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-user_agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36",
-    ]
-    if quality == "audio" and a_url:
-        cmd += ["-i", a_url, "-vn", "-c:a", "libmp3lame", "-q:a", "2", out_path]
-    elif v_url and a_url:
-        cmd += ["-i", v_url, "-i", a_url, "-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart", out_path]
-    else:
-        cmd += ["-i", v_url, "-c", "copy", "-movflags", "+faststart", out_path]
+    max_h = pick_max_height(quality)
+    update_task(task_id, status="FETCHING", title="Connecting via Cloudflare Relay...", progress=5)
 
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        active_processes[task_id] = proc
-        _, err_out = proc.communicate(timeout=240)
-        active_processes.pop(task_id, None)
-
-        flag = cancel_flags.pop(task_id, None)
-        if flag == "CANCELLED":
-            return False, "Cancelled by user"
-
-        if proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 1000:
-            fname = os.path.basename(out_path)
-            fsize = os.path.getsize(out_path)
-            update_task(
-                task_id,
-                status="COMPLETED",
-                title=safe_title,
-                filename=fname,
-                filepath=out_path,
-                category="AUDIO" if quality == "audio" else "VIDEO",
-                progress=100,
-                downloaded_bytes=fsize,
-                total_bytes=fsize,
-                speed=0,
-                eta=0,
-                error=""
-            )
-            return True, ""
-        return False, (err_out or "Stream merge failed")[:160]
+        info = fetch_json(f"{CF_YT_RELAY_URL}/?id={video_id}&mode=info&maxh={max_h}", timeout=15)
     except Exception as e:
-        active_processes.pop(task_id, None)
-        return False, str(e)[:160]
+        return "FAIL", "", f"Relay error: {str(e)[:120]}"
+
+    if not info.get("ok"):
+        return "FAIL", "", info.get("reason") or info.get("status") or "Relay blocked"
+
+    title = safe_filename(info.get("title") or f"YouTube_{video_id}")
+    duration = float(info.get("duration") or 0)
+    est_bytes = int(info.get("est_bytes") or 0)
+    has_video = bool(info.get("has_video"))
+    has_audio = bool(info.get("has_audio"))
+    has_muxed = bool(info.get("has_muxed"))
+    audio_is_mp4 = bool(info.get("audio_is_mp4"))
+
+    ext = "mp3" if quality == "audio" else "mp4"
+    out_path = os.path.join(DOWNLOAD_DIR, f"{title} [{video_id}].{ext}")
+    update_task(task_id, status="DOWNLOADING", title=title, progress=10, total_bytes=est_bytes)
+
+    recon = ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
+    base_ff = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1"]
+
+    if quality == "audio":
+        cmd = base_ff + recon + [
+            "-i", f"{CF_YT_RELAY_URL}/?id={video_id}&mode=audio",
+            "-vn", "-c:a", "libmp3lame", "-q:a", "2", out_path
+        ]
+    elif has_video and has_audio:
+        audio_codec = "copy" if audio_is_mp4 else "aac"
+        cmd = base_ff + recon + [
+            "-i", f"{CF_YT_RELAY_URL}/?id={video_id}&mode=video&maxh={max_h}"
+        ] + recon + [
+            "-i", f"{CF_YT_RELAY_URL}/?id={video_id}&mode=audio",
+            "-c:v", "copy", "-c:a", audio_codec, "-movflags", "+faststart", out_path
+        ]
+    elif has_muxed:
+        cmd = base_ff + recon + [
+            "-i", f"{CF_YT_RELAY_URL}/?id={video_id}&mode=muxed",
+            "-c", "copy", "-movflags", "+faststart", out_path
+        ]
+    else:
+        return "FAIL", "", "No downloadable stream found"
+
+    status, flag, err = run_ffmpeg_with_progress(task_id, cmd, duration, est_bytes, out_path)
+
+    if status == "FAIL" and quality != "audio" and has_muxed and (has_video and has_audio):
+        cmd_mux = base_ff + recon + [
+            "-i", f"{CF_YT_RELAY_URL}/?id={video_id}&mode=muxed",
+            "-c", "copy", "-movflags", "+faststart", out_path
+        ]
+        status, flag, err = run_ffmpeg_with_progress(task_id, cmd_mux, duration, est_bytes, out_path)
+
+    if status == "OK":
+        fname = os.path.basename(out_path)
+        fsize = os.path.getsize(out_path)
+        update_task(
+            task_id,
+            status="COMPLETED",
+            title=title,
+            filename=fname,
+            filepath=out_path,
+            category="AUDIO" if quality == "audio" else "VIDEO",
+            progress=100,
+            downloaded_bytes=fsize,
+            total_bytes=fsize,
+            speed=0,
+            eta=0,
+            error=""
+        )
+    return status, flag, err
 
 
 def clean_error(err_line):
@@ -474,30 +461,35 @@ def run_download(task_id):
     update_task(task_id, status="FETCHING", error="", speed=0, eta=0)
 
     try:
-        clients_to_try = YT_CLIENTS if platform == "YouTube" else [None]
-        last_err = ""
-
-        for idx, client in enumerate(clients_to_try):
-            if idx > 0:
-                update_task(task_id, status="FETCHING", title=f"Switching client ({client})...", error="")
-            status, flag, err = attempt_ytdlp(task_id, url, quality, client=client)
-            if status == "OK":
+        # Use Cloudflare Worker Relay FIRST for YouTube (cookie-free)
+        if platform == "YouTube" and CF_YT_RELAY_URL and not get_cookie_path():
+            st, flag, cf_err = cf_worker_youtube_download(task_id, url, quality)
+            if st == "OK":
                 return
-            if status == "STOPPED":
+            if st == "STOPPED":
                 if flag == "PAUSED":
                     update_task(task_id, status="PAUSED", speed=0, eta=0)
                 elif flag == "CANCELLED":
                     update_task(task_id, status="FAILED", speed=0, eta=0, error="Cancelled by user")
                 return
-            last_err = err
-            if "not a bot" not in (err or "").lower() and "sign in" not in (err or "").lower() and "requested format is not available" not in (err or "").lower():
-                break
+            last_err = cf_err
+        else:
+            last_err = ""
 
-        if platform == "YouTube":
-            ok, fb_err = fallback_youtube_download(task_id, url, quality)
-            if ok:
+        clients_to_try = YT_CLIENTS if platform == "YouTube" else [None]
+        for client in clients_to_try:
+            st, flag, err = attempt_ytdlp(task_id, url, quality, client=client)
+            if st == "OK":
                 return
-            last_err = fb_err or last_err
+            if st == "STOPPED":
+                if flag == "PAUSED":
+                    update_task(task_id, status="PAUSED", speed=0, eta=0)
+                elif flag == "CANCELLED":
+                    update_task(task_id, status="FAILED", speed=0, eta=0, error="Cancelled by user")
+                return
+            last_err = err or last_err
+            if "not a bot" not in (err or "").lower() and "sign in" not in (err or "").lower():
+                break
 
         update_task(
             task_id,
@@ -518,7 +510,7 @@ def health():
         "status": "ok",
         "app": "TurboLoad Cloud Engine",
         "pot_server": pot_server_ready,
-        "smart_yt_bypass": True
+        "cf_yt_relay": bool(CF_YT_RELAY_URL)
     })
 
 
@@ -569,35 +561,6 @@ def api_dashboard():
         "categories": categories,
         "downloads": rows
     })
-
-
-@app.route("/api/preview", methods=["POST"])
-def api_preview():
-    data = request.get_json(silent=True) or {}
-    url = (data.get("url") or "").strip()
-    if not url:
-        return jsonify({"ok": False, "error": "URL required"}), 400
-    try:
-        cmd = ["yt-dlp", "-J", "--no-playlist", "--no-warnings", "--skip-download"] + get_yt_args(url, client="android_vr") + [url]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
-        if res.returncode != 0 or not res.stdout.strip():
-            return jsonify({"ok": False, "error": "Preview unavailable"}), 404
-        info = json.loads(res.stdout)
-        size = info.get("filesize") or info.get("filesize_approx") or 0
-        if not size and info.get("formats"):
-            sizes = [f.get("filesize") or f.get("filesize_approx") or 0 for f in info["formats"]]
-            size = max(sizes) if sizes else 0
-        return jsonify({
-            "ok": True,
-            "title": info.get("title") or "Media File",
-            "thumbnail": info.get("thumbnail") or "",
-            "duration": info.get("duration") or 0,
-            "filesize": size,
-            "platform": info.get("extractor_key") or detect_platform(url),
-            "ext": info.get("ext") or "mp4"
-        })
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 500
 
 
 @app.route("/api/download", methods=["POST"])
@@ -700,26 +663,6 @@ def api_clear_failed():
         conn.commit()
         conn.close()
     return jsonify({"ok": True})
-
-
-@app.route("/api/move", methods=["POST"])
-def api_move():
-    data = request.get_json(silent=True) or {}
-    ids = data.get("ids") or []
-    folder = "".join(c for c in (data.get("folder") or "Moved") if c.isalnum() or c in (" ", "_", "-")).strip() or "Moved"
-    target_dir = os.path.join(DOWNLOAD_DIR, folder)
-    os.makedirs(target_dir, exist_ok=True)
-
-    moved = 0
-    for tid in ids:
-        task = get_task(tid)
-        if task and task.get("filepath") and os.path.exists(task["filepath"]):
-            dst = os.path.join(target_dir, os.path.basename(task["filepath"]))
-            if task["filepath"] != dst:
-                shutil.move(task["filepath"], dst)
-                update_task(tid, filepath=dst)
-                moved += 1
-    return jsonify({"ok": True, "moved": moved, "folder": folder})
 
 
 @app.route("/api/update-engine", methods=["POST"])

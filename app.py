@@ -1,13 +1,12 @@
 import os
 import re
-import json
 import time
 import shutil
 import sqlite3
 import threading
 import subprocess
 import urllib.request
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse
 from flask import Flask, request, jsonify, send_file
 from flask_cors import CORS
 
@@ -16,14 +15,12 @@ CORS(app, resources={r"/*": {"origins": "*"}})
 
 BASE_DIR = os.getcwd()
 DOWNLOAD_DIR = os.path.join(BASE_DIR, "downloads")
+THUMB_DIR = os.path.join(BASE_DIR, "thumbs")
 DB_PATH = os.path.join(BASE_DIR, "turboload.db")
 COOKIE_FILE = "/tmp/cookies.txt"
 POT_SERVER_SCRIPT = "/opt/bgutil/server/build/main.js"
-CF_YT_RELAY_URL = os.environ.get(
-    "CF_YT_RELAY_URL",
-    "https://yt-relay-test.shamsushaz14.workers.dev"
-).rstrip("/")
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+os.makedirs(THUMB_DIR, exist_ok=True)
 
 active_processes = {}
 cancel_flags = {}
@@ -31,6 +28,7 @@ db_lock = threading.Lock()
 pot_server_ready = False
 
 YT_CLIENTS = ["android_vr", "tv_embedded", "mweb"]
+UA_CHROME = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 
 def start_pot_server():
@@ -83,172 +81,6 @@ def get_yt_args(url, client=None):
     return args
 
 
-def extract_yt_id(url):
-    m = re.search(r"(?:v=|youtu\.be/|shorts/|embed/|live/)([A-Za-z0-9_-]{11})", url or "")
-    if m:
-        return m.group(1)
-    qs = parse_qs(urlparse(url or "").query)
-    if "v" in qs and qs["v"]:
-        return qs["v"][0][:11]
-    return None
-
-
-def safe_filename(name):
-    cleaned = re.sub(r'[\\/*?:"<>|\r\n]+', "", (name or "YouTube_Video")).strip()
-    return cleaned[:75] or "YouTube_Video"
-
-
-def fetch_json(url, timeout=15):
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "TurboLoad/1.0", "Accept": "application/json"}
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="ignore"))
-
-
-def pick_max_height(quality):
-    if quality == "1080":
-        return 1080
-    if quality == "720":
-        return 720
-    if quality == "480":
-        return 480
-    return 1080
-
-
-def run_ffmpeg_with_progress(task_id, cmd, duration, est_bytes, out_path):
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1
-    )
-    active_processes[task_id] = proc
-    last_err = ""
-    last_update = 0.0
-
-    for raw in proc.stdout:
-        line = raw.strip()
-        if not line:
-            continue
-        if line.startswith("out_time_us="):
-            now = time.time()
-            if now - last_update >= 0.7:
-                last_update = now
-                try:
-                    us = int(line.split("=", 1)[1])
-                    pct = round(min((us / 1_000_000.0) / duration * 100.0, 99.0), 1) if duration > 0 else 45.0
-                    cur_bytes = os.path.getsize(out_path) if os.path.exists(out_path) else 0
-                    update_task(
-                        task_id,
-                        status="DOWNLOADING",
-                        progress=max(pct, 5.0),
-                        downloaded_bytes=cur_bytes,
-                        total_bytes=max(est_bytes, cur_bytes)
-                    )
-                except Exception:
-                    pass
-        elif not any(line.startswith(k) for k in ("frame=", "fps=", "stream_", "bitrate=", "total_size=", "out_time", "dup_frames=", "drop_frames=", "speed=", "progress=")):
-            last_err = line
-
-    proc.wait()
-    active_processes.pop(task_id, None)
-
-    flag = cancel_flags.pop(task_id, None)
-    if flag:
-        return "STOPPED", flag, ""
-
-    if proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 1000:
-        return "OK", "", ""
-    return "FAIL", "", last_err or "Cloudflare relay merge failed"
-
-
-def cf_worker_youtube_download(task_id, url, quality):
-    if not CF_YT_RELAY_URL:
-        return "FAIL", "", "Relay URL not configured"
-
-    video_id = extract_yt_id(url)
-    if not video_id:
-        return "FAIL", "", "Invalid YouTube URL"
-
-    max_h = pick_max_height(quality)
-    update_task(task_id, status="FETCHING", title="Connecting via Cloudflare Relay...", progress=5)
-
-    try:
-        info = fetch_json(f"{CF_YT_RELAY_URL}/?id={video_id}&mode=info&maxh={max_h}", timeout=15)
-    except Exception as e:
-        return "FAIL", "", f"Relay error: {str(e)[:120]}"
-
-    if not info.get("ok"):
-        return "FAIL", "", info.get("reason") or info.get("status") or "Relay blocked"
-
-    title = safe_filename(info.get("title") or f"YouTube_{video_id}")
-    duration = float(info.get("duration") or 0)
-    est_bytes = int(info.get("est_bytes") or 0)
-    has_video = bool(info.get("has_video"))
-    has_audio = bool(info.get("has_audio"))
-    has_muxed = bool(info.get("has_muxed"))
-    audio_is_mp4 = bool(info.get("audio_is_mp4"))
-
-    ext = "mp3" if quality == "audio" else "mp4"
-    out_path = os.path.join(DOWNLOAD_DIR, f"{title} [{video_id}].{ext}")
-    update_task(task_id, status="DOWNLOADING", title=title, progress=10, total_bytes=est_bytes)
-
-    recon = ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
-    base_ff = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1"]
-
-    if quality == "audio":
-        cmd = base_ff + recon + [
-            "-i", f"{CF_YT_RELAY_URL}/?id={video_id}&mode=audio",
-            "-vn", "-c:a", "libmp3lame", "-q:a", "2", out_path
-        ]
-    elif has_video and has_audio:
-        audio_codec = "copy" if audio_is_mp4 else "aac"
-        cmd = base_ff + recon + [
-            "-i", f"{CF_YT_RELAY_URL}/?id={video_id}&mode=video&maxh={max_h}"
-        ] + recon + [
-            "-i", f"{CF_YT_RELAY_URL}/?id={video_id}&mode=audio",
-            "-c:v", "copy", "-c:a", audio_codec, "-movflags", "+faststart", out_path
-        ]
-    elif has_muxed:
-        cmd = base_ff + recon + [
-            "-i", f"{CF_YT_RELAY_URL}/?id={video_id}&mode=muxed",
-            "-c", "copy", "-movflags", "+faststart", out_path
-        ]
-    else:
-        return "FAIL", "", "No downloadable stream found"
-
-    status, flag, err = run_ffmpeg_with_progress(task_id, cmd, duration, est_bytes, out_path)
-
-    if status == "FAIL" and quality != "audio" and has_muxed and (has_video and has_audio):
-        cmd_mux = base_ff + recon + [
-            "-i", f"{CF_YT_RELAY_URL}/?id={video_id}&mode=muxed",
-            "-c", "copy", "-movflags", "+faststart", out_path
-        ]
-        status, flag, err = run_ffmpeg_with_progress(task_id, cmd_mux, duration, est_bytes, out_path)
-
-    if status == "OK":
-        fname = os.path.basename(out_path)
-        fsize = os.path.getsize(out_path)
-        update_task(
-            task_id,
-            status="COMPLETED",
-            title=title,
-            filename=fname,
-            filepath=out_path,
-            category="AUDIO" if quality == "audio" else "VIDEO",
-            progress=100,
-            downloaded_bytes=fsize,
-            total_bytes=fsize,
-            speed=0,
-            eta=0,
-            error=""
-        )
-    return status, flag, err
-
-
 def clean_error(err_line):
     msg = re.sub(r"^ERROR:\s*(\[[^\]]+\]\s*[^:]+:\s*)?", "", (err_line or "").strip())
     return msg[:180] or "Download failed"
@@ -273,6 +105,7 @@ def init_db():
                 platform TEXT DEFAULT 'Web',
                 category TEXT DEFAULT 'VIDEO',
                 quality TEXT DEFAULT 'best',
+                resolution TEXT DEFAULT '',
                 status TEXT DEFAULT 'QUEUED',
                 progress REAL DEFAULT 0,
                 downloaded_bytes INTEGER DEFAULT 0,
@@ -284,6 +117,10 @@ def init_db():
                 created_at REAL DEFAULT 0
             )
         """)
+        # Safe migration for existing databases
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(downloads)").fetchall()}
+        if "resolution" not in cols:
+            conn.execute("ALTER TABLE downloads ADD COLUMN resolution TEXT DEFAULT ''")
         conn.commit()
         conn.close()
 
@@ -297,7 +134,7 @@ def detect_platform(url):
         return "YouTube"
     if "instagram.com" in u or "instagr.am" in u:
         return "Instagram"
-    if "facebook.com" in u or "fb.watch" in u:
+    if "facebook.com" in u or "fb.watch" in u or "fb.com" in u:
         return "Facebook"
     if "twitter.com" in u or "x.com" in u:
         return "X"
@@ -305,6 +142,18 @@ def detect_platform(url):
         return "Threads"
     if "pinterest.com" in u or "pin.it" in u:
         return "Pinterest"
+    if "reddit.com" in u or "redd.it" in u:
+        return "Reddit"
+    if "tiktok.com" in u:
+        return "TikTok"
+    if "snapchat.com" in u:
+        return "Snapchat"
+    if "linkedin.com" in u:
+        return "LinkedIn"
+    if "sharechat.com" in u:
+        return "ShareChat"
+    if "t.me" in u or "telegram." in u:
+        return "Telegram"
     return urlparse(url).netloc.replace("www.", "") or "Web"
 
 
@@ -318,12 +167,6 @@ def detect_category(filename, quality=""):
         return "AUDIO"
     if ext in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
         return "IMAGE"
-    if ext in (".pdf", ".doc", ".docx", ".txt", ".xls", ".xlsx", ".ppt"):
-        return "DOCUMENT"
-    if ext in (".zip", ".rar", ".7z", ".tar", ".gz"):
-        return "ARCHIVE"
-    if ext == ".apk":
-        return "APK"
     return "VIDEO"
 
 
@@ -347,30 +190,207 @@ def get_task(task_id):
         return dict(row) if row else None
 
 
+def cache_thumbnail_bg(task_id, thumb_url):
+    if not thumb_url or not thumb_url.startswith("http"):
+        return
+    thumb_path = os.path.join(THUMB_DIR, f"{task_id}.jpg")
+    if os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 800:
+        return
+    try:
+        req = urllib.request.Request(
+            thumb_url,
+            headers={"User-Agent": UA_CHROME}
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = resp.read(2 * 1024 * 1024)
+            if data and len(data) > 500:
+                with open(thumb_path, "wb") as f:
+                    f.write(data)
+    except Exception:
+        pass
+
+
+def generate_thumb_from_video(task_id, filepath):
+    """Fast 1-frame JPEG thumbnail directly from the downloaded video (guaranteed actual preview)."""
+    if not filepath or not os.path.exists(filepath):
+        return False
+    thumb_path = os.path.join(THUMB_DIR, f"{task_id}.jpg")
+    if os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 800:
+        return True
+    try:
+        res = subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-ss", "00:00:00.6", "-i", filepath,
+                "-frames:v", "1", "-vf", "scale=360:-2", "-q:v", "4",
+                thumb_path
+            ],
+            capture_output=True, text=True, timeout=15
+        )
+        if res.returncode == 0 and os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 500:
+            return True
+        # Retry at 0.0s for very short clips
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-i", filepath,
+                "-frames:v", "1", "-vf", "scale=360:-2", "-q:v", "4",
+                thumb_path
+            ],
+            capture_output=True, text=True, timeout=15
+        )
+        return os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 500
+    except Exception:
+        return False
+
+
+def probe_video_info(filepath):
+    """Single fast ffprobe call returning (acodec, resolution_label)."""
+    acodec = ""
+    res_label = ""
+    try:
+        probe = subprocess.run(
+            [
+                "ffprobe", "-v", "error",
+                "-show_entries", "stream=codec_type,codec_name,width,height",
+                "-of", "csv=p=0", filepath
+            ],
+            capture_output=True, text=True, timeout=12
+        )
+        for line in (probe.stdout or "").splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 2:
+                # ffprobe csv order follows stream entries: codec_name,codec_type,width,height
+                c_name = parts[0].lower()
+                c_type = parts[1].lower()
+                if c_type == "audio" and not acodec:
+                    acodec = c_name
+                elif c_type == "video" and not res_label and len(parts) >= 4:
+                    try:
+                        w = int(parts[2])
+                        h = int(parts[3])
+                        if w > 0 and h > 0:
+                            short_side = min(w, h)
+                            if short_side >= 2100:
+                                res_label = f"4K ({w}x{h})"
+                            elif short_side >= 1400:
+                                res_label = f"2K ({w}x{h})"
+                            elif short_side >= 1000:
+                                res_label = f"1080p ({w}x{h})"
+                            elif short_side >= 700:
+                                res_label = f"720p ({w}x{h})"
+                            elif short_side >= 460:
+                                res_label = f"480p ({w}x{h})"
+                            else:
+                                res_label = f"{short_side}p ({w}x{h})"
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+    return acodec, res_label
+
+
+def ensure_android_audio_and_probe(filepath):
+    """
+    Fast path: if already MP4 + AAC, return immediately (0s overhead!).
+    Only transcode audio to AAC if audio is Opus/Vorbis/etc. or container is not MP4.
+    """
+    if not filepath or not os.path.exists(filepath):
+        return filepath, ""
+    base, ext = os.path.splitext(filepath)
+    if ext.lower() not in (".mp4", ".mkv", ".webm", ".mov"):
+        return filepath, ""
+
+    acodec, res_label = probe_video_info(filepath)
+
+    if ext.lower() == ".mp4" and acodec == "aac":
+        return filepath, res_label
+    if not acodec:
+        # Video without audio track; remux to mp4 only if not mp4
+        if ext.lower() == ".mp4":
+            return filepath, res_label
+
+    tmp_mp4 = base + "_aac.mp4"
+    try:
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", filepath,
+            "-map", "0:v:0",
+        ]
+        if acodec:
+            cmd += ["-map", "0:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k"]
+        else:
+            cmd += ["-c:v", "copy"]
+        cmd += ["-movflags", "+faststart", tmp_mp4]
+
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        if res.returncode == 0 and os.path.exists(tmp_mp4) and os.path.getsize(tmp_mp4) > 1000:
+            target = base + ".mp4"
+            if os.path.exists(filepath) and filepath != target:
+                os.remove(filepath)
+            os.replace(tmp_mp4, target)
+            return target, res_label
+    except Exception:
+        pass
+
+    if os.path.exists(tmp_mp4):
+        try:
+            os.remove(tmp_mp4)
+        except Exception:
+            pass
+    return filepath, res_label
+
+
+def build_quality_args(quality):
+    """
+    Orientation-aware high-resolution format selection!
+    Using yt-dlp `-S res:...` sorts by min(width, height) so BOTH:
+      - Portrait 1080x1920 Reels / Shorts / TikTok = 1080p Full HD
+      - Landscape 1920x1080 Videos = 1080p Full HD
+    And `bv*+ba/b` always prefers true HD DASH video+audio over low-res 360p/480p combined streams.
+    """
+    if quality == "audio":
+        return ["-x", "--audio-format", "mp3", "--audio-quality", "0"]
+
+    sort_map = {
+        "best": "res,fps,vcodec:h264,acodec:aac,ext:mp4:m4a",
+        "1080": "res:1080,fps,vcodec:h264,acodec:aac,ext:mp4:m4a",
+        "720":  "res:720,fps,vcodec:h264,acodec:aac,ext:mp4:m4a",
+        "480":  "res:480,fps,vcodec:h264,acodec:aac,ext:mp4:m4a",
+        "360":  "res:360,fps,vcodec:h264,acodec:aac,ext:mp4:m4a",
+    }
+    sort_spec = sort_map.get(quality, sort_map["best"])
+    return [
+        "-f", "bv*+ba/b",
+        "-S", sort_spec,
+        "--merge-output-format", "mp4",
+        "--remux-video", "mp4"
+    ]
+
+
 def attempt_ytdlp(task_id, url, quality, client=None):
     out_template = os.path.join(DOWNLOAD_DIR, "%(title).80s [%(id)s].%(ext)s")
     cmd = [
         "yt-dlp",
+        "--no-simulate",
         "--newline",
         "--continue",
         "--no-playlist",
         "--no-warnings",
+        "--no-mtime",
+        "--no-check-certificates",
+        "--geo-bypass",
+        "--user-agent", UA_CHROME,
+        "--concurrent-fragments", "4",
+        "--socket-timeout", "12",
+        "--retries", "4",
+        "--fragment-retries", "4",
+        "--print", "before_dl:META|%(title).90s|%(thumbnail)s|%(width)sx%(height)s",
         "--progress-template",
         "download:PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s",
         "--print", "after_move:FINAL_PATH|%(filepath)s",
         "-o", out_template,
-    ] + get_yt_args(url, client=client)
-
-    if quality == "audio":
-        cmd += ["-x", "--audio-format", "mp3", "--audio-quality", "0"]
-    elif quality == "1080":
-        cmd += ["-f", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best", "--merge-output-format", "mp4"]
-    elif quality == "720":
-        cmd += ["-f", "bestvideo[height<=720]+bestaudio/best[height<=720]/best", "--merge-output-format", "mp4"]
-    elif quality == "480":
-        cmd += ["-f", "bestvideo[height<=480]+bestaudio/best[height<=480]/best", "--merge-output-format", "mp4"]
-    else:
-        cmd += ["-f", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/bestvideo+bestaudio/best", "--merge-output-format", "mp4"]
+    ] + get_yt_args(url, client=client) + build_quality_args(quality)
 
     cmd.append(url)
 
@@ -384,13 +404,33 @@ def attempt_ytdlp(task_id, url, quality, client=None):
     active_processes[task_id] = proc
     final_path = ""
     last_err = ""
+    last_prog_ts = 0.0
 
     for raw_line in proc.stdout:
         line = raw_line.strip()
         if not line:
             continue
 
-        if line.startswith("PROG|"):
+        if line.startswith("META|"):
+            parts = line.split("|", 3)
+            t_title = parts[1].strip() if len(parts) > 1 and parts[1].strip() not in ("NA", "None", "") else ""
+            t_thumb = parts[2].strip() if len(parts) > 2 and parts[2].strip().startswith("http") else ""
+            t_res = parts[3].strip() if len(parts) > 3 and "NA" not in parts[3] and "None" not in parts[3] else ""
+            patch = {}
+            if t_title:
+                patch["title"] = t_title
+            if t_res:
+                patch["resolution"] = t_res
+            if t_thumb:
+                patch["thumbnail"] = t_thumb
+                threading.Thread(target=cache_thumbnail_bg, args=(task_id, t_thumb), daemon=True).start()
+            if patch:
+                update_task(task_id, **patch)
+        elif line.startswith("PROG|"):
+            now = time.time()
+            if now - last_prog_ts < 0.25:
+                continue
+            last_prog_ts = now
             parts = line.split("|")
             if len(parts) >= 6:
                 def to_num(v):
@@ -426,24 +466,31 @@ def attempt_ytdlp(task_id, url, quality, client=None):
         return "STOPPED", flag, ""
 
     if proc.returncode == 0 and final_path and os.path.exists(final_path):
+        res_label = ""
+        if quality != "audio":
+            final_path, res_label = ensure_android_audio_and_probe(final_path)
+            # Guarantee real JPEG thumbnail exists on server immediately
+            generate_thumb_from_video(task_id, final_path)
         fname = os.path.basename(final_path)
         fsize = os.path.getsize(final_path)
         cat = detect_category(fname, quality)
         title = os.path.splitext(fname)[0]
-        update_task(
-            task_id,
-            status="COMPLETED",
-            title=title,
-            filename=fname,
-            filepath=final_path,
-            category=cat,
-            progress=100,
-            downloaded_bytes=fsize,
-            total_bytes=fsize,
-            speed=0,
-            eta=0,
-            error=""
-        )
+        patch = {
+            "status": "COMPLETED",
+            "title": title,
+            "filename": fname,
+            "filepath": final_path,
+            "category": cat,
+            "progress": 100,
+            "downloaded_bytes": fsize,
+            "total_bytes": fsize,
+            "speed": 0,
+            "eta": 0,
+            "error": ""
+        }
+        if res_label:
+            patch["resolution"] = res_label
+        update_task(task_id, **patch)
         return "OK", "", ""
 
     return "FAIL", "", last_err
@@ -461,21 +508,7 @@ def run_download(task_id):
     update_task(task_id, status="FETCHING", error="", speed=0, eta=0)
 
     try:
-        # Use Cloudflare Worker Relay FIRST for YouTube (cookie-free)
-        if platform == "YouTube" and CF_YT_RELAY_URL and not get_cookie_path():
-            st, flag, cf_err = cf_worker_youtube_download(task_id, url, quality)
-            if st == "OK":
-                return
-            if st == "STOPPED":
-                if flag == "PAUSED":
-                    update_task(task_id, status="PAUSED", speed=0, eta=0)
-                elif flag == "CANCELLED":
-                    update_task(task_id, status="FAILED", speed=0, eta=0, error="Cancelled by user")
-                return
-            last_err = cf_err
-        else:
-            last_err = ""
-
+        last_err = ""
         clients_to_try = YT_CLIENTS if platform == "YouTube" else [None]
         for client in clients_to_try:
             st, flag, err = attempt_ytdlp(task_id, url, quality, client=client)
@@ -508,9 +541,10 @@ def run_download(task_id):
 def health():
     return jsonify({
         "status": "ok",
-        "app": "TurboLoad Cloud Engine",
+        "app": "TurboLoad Fast HD Engine v2",
         "pot_server": pot_server_ready,
-        "cf_yt_relay": bool(CF_YT_RELAY_URL)
+        "orientation_aware_hd": True,
+        "server_ffmpeg_thumbs": True
     })
 
 
@@ -538,11 +572,6 @@ def api_dashboard():
     disk = shutil.disk_usage(DOWNLOAD_DIR)
     disk_pct = round((disk.used / disk.total) * 100, 1) if disk.total else 0
 
-    categories = {}
-    for d in completed:
-        c = d.get("category") or "VIDEO"
-        categories[c] = categories.get(c, 0) + 1
-
     return jsonify({
         "stats": {
             "active": len(active),
@@ -558,7 +587,6 @@ def api_dashboard():
             "disk_percent": disk_pct,
             "download_dir": DOWNLOAD_DIR
         },
-        "categories": categories,
         "downloads": rows
     })
 
@@ -594,7 +622,35 @@ def api_file(task_id):
     task = get_task(task_id)
     if not task or not task.get("filepath") or not os.path.exists(task["filepath"]):
         return jsonify({"error": "File not found"}), 404
-    return send_file(task["filepath"], as_attachment=True, download_name=task.get("filename") or "media.mp4")
+    return send_file(task["filepath"], as_attachment=True, download_name=task.get("filename") or "media.mp4", conditional=True)
+
+
+@app.route("/api/stream/<int:task_id>", methods=["GET"])
+def api_stream(task_id):
+    task = get_task(task_id)
+    if not task or not task.get("filepath") or not os.path.exists(task["filepath"]):
+        return jsonify({"error": "File not found"}), 404
+    return send_file(task["filepath"], as_attachment=False, conditional=True)
+
+
+@app.route("/api/thumb/<int:task_id>", methods=["GET"])
+def api_thumb(task_id):
+    local_thumb = os.path.join(THUMB_DIR, f"{task_id}.jpg")
+    if os.path.exists(local_thumb) and os.path.getsize(local_thumb) > 500:
+        return send_file(local_thumb, mimetype="image/jpeg")
+
+    task = get_task(task_id)
+    if task:
+        # 1. Try generating a real frame directly from the local video file (fastest & 100% reliable)
+        if task.get("filepath") and os.path.exists(task["filepath"]):
+            if generate_thumb_from_video(task_id, task["filepath"]):
+                return send_file(local_thumb, mimetype="image/jpeg")
+        # 2. Fallback to social thumbnail URL
+        if task.get("thumbnail"):
+            cache_thumbnail_bg(task_id, task["thumbnail"])
+            if os.path.exists(local_thumb) and os.path.getsize(local_thumb) > 500:
+                return send_file(local_thumb, mimetype="image/jpeg")
+    return jsonify({"error": "Thumbnail not found"}), 404
 
 
 @app.route("/api/cancel/<int:task_id>", methods=["POST"])
@@ -645,6 +701,12 @@ def api_delete(task_id):
         if del_file and task.get("filepath") and os.path.exists(task["filepath"]):
             try:
                 os.remove(task["filepath"])
+            except Exception:
+                pass
+        thumb_p = os.path.join(THUMB_DIR, f"{task_id}.jpg")
+        if os.path.exists(thumb_p):
+            try:
+                os.remove(thumb_p)
             except Exception:
                 pass
         with db_lock:

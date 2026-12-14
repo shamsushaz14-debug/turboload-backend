@@ -85,7 +85,7 @@ def get_yt_args(url, client=None):
 
 def clean_error(err_line):
     msg = re.sub(r"^ERROR:\s*(\[[^\]]+\]\s*[^:]+:\s*)?", "", (err_line or "").strip())
-    return msg[:180] or "Download failed"
+    return msg[:180] or "Download failed — tap retry"
 
 
 def get_db():
@@ -128,6 +128,12 @@ def init_db():
             conn.execute("ALTER TABLE downloads ADD COLUMN uid TEXT DEFAULT ''")
         if "has_thumb" not in cols:
             conn.execute("ALTER TABLE downloads ADD COLUMN has_thumb INTEGER DEFAULT 0")
+        # Clear any zombie tasks left over from a previous server restart
+        conn.execute("""
+            UPDATE downloads
+            SET status='FAILED', speed=0, eta=0, error='Interrupted by server restart — tap retry'
+            WHERE status IN ('QUEUED', 'FETCHING', 'DOWNLOADING')
+        """)
         conn.commit()
         conn.close()
 
@@ -313,11 +319,8 @@ def probe_video_info(filepath):
 
 def ensure_android_audio_and_probe(filepath):
     """
-    Guarantees Android/Vivo Gallery compatible MP4 + Stereo AAC-LC audio!
-    - If already MP4 + single standard AAC-LC audio track (<=2ch): 0s instant pass-through.
-    - If Opus / Vorbis / AC3 / EC3 / HE-AAC / WebM / MKV / multi-track:
-      fast remux with `-c:v copy -c:a aac -ar 44100 -ac 2 -b:a 192k -movflags +faststart`.
-    Returns: (final_path, res_label, has_audio)
+    Guarantees Android/Vivo Gallery compatible MP4 + Stereo AAC-LC audio
+    without exhausting Render Free Tier 512MB RAM!
     """
     if not filepath or not os.path.exists(filepath):
         return filepath, "", False
@@ -349,6 +352,7 @@ def ensure_android_audio_and_probe(filepath):
     try:
         cmd = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-threads", "1",
             "-i", filepath,
             "-map", "0:v:0",
         ]
@@ -356,25 +360,13 @@ def ensure_android_audio_and_probe(filepath):
             cmd += [
                 "-map", "0:a:0",
                 "-c:v", "copy",
-                "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "192k",
+                "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "160k",
             ]
         else:
             cmd += ["-c:v", "copy"]
         cmd += ["-movflags", "+faststart", tmp_mp4]
 
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-        if res.returncode != 0 and has_audio:
-            # Fallback if video codec cannot be stream-copied into MP4 container
-            cmd_re = [
-                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                "-i", filepath,
-                "-map", "0:v:0", "-map", "0:a:0",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "192k",
-                "-movflags", "+faststart", tmp_mp4
-            ]
-            res = subprocess.run(cmd_re, capture_output=True, text=True, timeout=240)
-
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
         if res.returncode == 0 and os.path.exists(tmp_mp4) and os.path.getsize(tmp_mp4) > 1000:
             target = base + ".mp4"
             if os.path.exists(filepath) and filepath != target:
@@ -393,13 +385,6 @@ def ensure_android_audio_and_probe(filepath):
 
 
 def build_quality_args(quality, force_audio_muxed=False):
-    """
-    Orientation-aware HD format selector with MANDATORY audio priority:
-    - `-S res:...` sorts by min(width, height) so both Portrait 1080x1920 Reels
-      and Landscape 1920x1080 videos get true 1080p Full HD.
-    - `bv*[acodec=none]+ba[vcodec=none]` cleanly pairs HD video + audio DASH streams.
-    - `b[acodec!=none]` ensures muxed streams ALWAYS have audio (never silent previews).
-    """
     if quality == "audio":
         return ["-x", "--audio-format", "mp3", "--audio-quality", "0"]
 
@@ -413,7 +398,7 @@ def build_quality_args(quality, force_audio_muxed=False):
     sort_spec = sort_map.get(quality, sort_map["best"])
 
     if force_audio_muxed:
-        fmt = "b[acodec!=none]/bv*+ba[vcodec=none]/bv*+ba/b"
+        fmt = "b[acodec!=none]/bv*+ba/b"
     else:
         fmt = "bv*[acodec=none]+ba[vcodec=none]/bv*+ba/b[acodec!=none]/b"
 
@@ -426,10 +411,11 @@ def build_quality_args(quality, force_audio_muxed=False):
 
 def attempt_ytdlp(task_id, task_uid, url, quality, client=None, force_audio_muxed=False):
     suffix = "_aud" if force_audio_muxed else ""
-    out_template = os.path.join(DOWNLOAD_DIR, f"%(title).75s [%(id)s_{task_uid[:6]}{suffix}].%(ext)s")
+    out_template = os.path.join(DOWNLOAD_DIR, f"%(title).70s [%(id)s_{task_uid[:6]}{suffix}].%(ext)s")
     cmd = [
         "yt-dlp",
         "--no-simulate",
+        "--progress",
         "--newline",
         "--continue",
         "--no-playlist",
@@ -438,14 +424,15 @@ def attempt_ytdlp(task_id, task_uid, url, quality, client=None, force_audio_muxe
         "--no-check-certificates",
         "--geo-bypass",
         "--user-agent", UA_CHROME,
-        "--concurrent-fragments", "4",
-        "--socket-timeout", "12",
-        "--retries", "4",
-        "--fragment-retries", "4",
-        "--print", "before_dl:META|%(title).90s|%(thumbnail)s|%(width)sx%(height)s",
+        "--concurrent-fragments", "2",
+        "--socket-timeout", "15",
+        "--retries", "3",
+        "--fragment-retries", "3",
+        # Safe delimiter <<< with title LAST so '|' in Facebook titles NEVER breaks resolution/thumb!
+        "--print", "before_dl:META<<<%(width)sx%(height)s<<<%(thumbnail)s<<<%(title).90s",
         "--progress-template",
         "download:PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s",
-        "--print", "after_move:FINAL_PATH|%(filepath)s",
+        "--print", "after_move:FINAL_PATH<<<%(filepath)s",
         "-o", out_template,
     ] + get_yt_args(url, client=client) + build_quality_args(quality, force_audio_muxed=force_audio_muxed)
 
@@ -461,23 +448,45 @@ def attempt_ytdlp(task_id, task_uid, url, quality, client=None, force_audio_muxe
     active_processes[task_id] = proc
     final_path = ""
     last_err = ""
+    last_output_line = ""
     last_prog_ts = 0.0
+    last_activity = [time.time()]
+    timed_out = [False]
+    start_ts = time.time()
+
+    def watchdog():
+        while proc.poll() is None:
+            now = time.time()
+            if (now - last_activity[0] > 95) or (now - start_ts > 360):
+                timed_out[0] = True
+                try:
+                    proc.terminate()
+                    time.sleep(2)
+                    if proc.poll() is None:
+                        proc.kill()
+                except Exception:
+                    pass
+                return
+            time.sleep(3)
+
+    threading.Thread(target=watchdog, daemon=True).start()
 
     for raw_line in proc.stdout:
         line = raw_line.strip()
         if not line:
             continue
+        last_activity[0] = time.time()
 
-        if line.startswith("META|"):
-            parts = line.split("|", 3)
-            t_title = parts[1].strip() if len(parts) > 1 and parts[1].strip() not in ("NA", "None", "") else ""
+        if line.startswith("META<<<"):
+            parts = line.split("<<<", 3)
+            raw_res = parts[1].strip() if len(parts) > 1 else ""
             t_thumb = parts[2].strip() if len(parts) > 2 and parts[2].strip().startswith("http") else ""
-            t_res = parts[3].strip() if len(parts) > 3 and "NA" not in parts[3] and "None" not in parts[3] else ""
+            t_title = parts[3].strip() if len(parts) > 3 and parts[3].strip() not in ("NA", "None", "") else ""
             patch = {}
             if t_title:
                 patch["title"] = t_title
-            if t_res:
-                patch["resolution"] = t_res
+            if re.match(r"^\d{2,4}x\d{2,4}$", raw_res):
+                patch["resolution"] = raw_res
             if t_thumb:
                 patch["thumbnail"] = t_thumb
                 threading.Thread(target=cache_thumbnail_bg, args=(task_id, task_uid, t_thumb), daemon=True).start()
@@ -510,10 +519,12 @@ def attempt_ytdlp(task_id, task_uid, url, quality, client=None, force_audio_muxe
                     eta=eta,
                     progress=min(pct, 99.9)
                 )
-        elif line.startswith("FINAL_PATH|"):
-            final_path = line.split("|", 1)[1].strip()
-        elif "ERROR:" in line:
+        elif line.startswith("FINAL_PATH<<<"):
+            final_path = line.split("<<<", 1)[1].strip()
+        elif "ERROR:" in line or "HTTP Error" in line or "Unable to" in line:
             last_err = line
+        else:
+            last_output_line = line
 
     proc.wait()
     active_processes.pop(task_id, None)
@@ -522,6 +533,9 @@ def attempt_ytdlp(task_id, task_uid, url, quality, client=None, force_audio_muxe
     if flag:
         return "STOPPED", flag, "", "", False
 
+    if timed_out[0]:
+        return "FAIL", "", "", "Download timed out — tap retry", False
+
     if proc.returncode == 0 and final_path and os.path.exists(final_path):
         res_label = ""
         has_audio = True
@@ -529,17 +543,16 @@ def attempt_ytdlp(task_id, task_uid, url, quality, client=None, force_audio_muxe
             final_path, res_label, has_audio = ensure_android_audio_and_probe(final_path)
         return "OK", final_path, res_label, "", has_audio
 
-    return "FAIL", "", "", last_err, False
+    err_out = last_err or (f"Exit {proc.returncode}: {last_output_line}" if last_output_line else f"Engine stopped (code {proc.returncode})")
+    return "FAIL", "", "", err_out, False
 
 
 def finalize_completed_task(task_id, task_uid, filepath, quality, res_label):
     if quality != "audio":
-        # Always overwrite with a guaranteed real frame from THIS exact video
         generate_thumb_from_video(task_id, task_uid, filepath, overwrite=True)
     fname = os.path.basename(filepath)
     fsize = os.path.getsize(filepath)
     cat = detect_category(fname, quality)
-    # Strip internal uid tag from displayed title cleanly
     clean_title = re.sub(r"\s*\[[^\]]+_[a-f0-9]{6}(?:_aud)?\]$", "", os.path.splitext(fname)[0]).strip() or os.path.splitext(fname)[0]
     patch = {
         "status": "COMPLETED",
@@ -572,7 +585,7 @@ def run_download(task_id):
         update_task(task_id, uid=task_uid)
 
     cancel_flags[task_id] = None
-    update_task(task_id, status="FETCHING", error="", speed=0, eta=0)
+    update_task(task_id, status="FETCHING", error="", speed=0, eta=0, progress=0, downloaded_bytes=0)
 
     try:
         last_err = ""
@@ -582,7 +595,6 @@ def run_download(task_id):
                 task_id, task_uid, url, quality, client=client, force_audio_muxed=False
             )
             if st == "OK":
-                # Audio Safety Check: if video ended up silent (video-only DASH), auto-retry for audio stream!
                 if quality != "audio" and not has_audio:
                     update_task(task_id, status="FETCHING", progress=92)
                     st2, fpath2, res_label2, _, has_audio2 = attempt_ytdlp(
@@ -612,6 +624,24 @@ def run_download(task_id):
                 return
 
             last_err = err or last_err
+
+            # Automatic safe fallback for non-YouTube (Facebook/Instagram/etc.) if DASH selector fails
+            if platform != "YouTube" and quality != "audio":
+                st_fb, fpath_fb, res_fb, err_fb, _ = attempt_ytdlp(
+                    task_id, task_uid, url, quality, client=None, force_audio_muxed=True
+                )
+                if st_fb == "OK":
+                    finalize_completed_task(task_id, task_uid, fpath_fb, quality, res_fb)
+                    return
+                if st_fb == "STOPPED":
+                    if fpath_fb == "PAUSED":
+                        update_task(task_id, status="PAUSED", speed=0, eta=0)
+                    else:
+                        update_task(task_id, status="FAILED", speed=0, eta=0, error="Cancelled by user")
+                    return
+                last_err = err_fb or last_err
+                break
+
             if "not a bot" not in (err or "").lower() and "sign in" not in (err or "").lower():
                 break
 
@@ -632,11 +662,10 @@ def run_download(task_id):
 def health():
     return jsonify({
         "status": "ok",
-        "app": "TurboLoad Fast HD Engine v3",
+        "app": "TurboLoad Fast HD Engine v4",
         "pot_server": pot_server_ready,
-        "orientation_aware_hd": True,
-        "guaranteed_aac_audio": True,
-        "uid_isolated_thumbs": True
+        "live_progress_enabled": True,
+        "anti_hang_watchdog": True
     })
 
 
@@ -766,7 +795,10 @@ def api_cancel(task_id):
     cancel_flags[task_id] = "CANCELLED"
     proc = active_processes.get(task_id)
     if proc:
-        proc.terminate()
+        try:
+            proc.terminate()
+        except Exception:
+            pass
     else:
         update_task(task_id, status="FAILED", speed=0, eta=0, error="Cancelled")
     return jsonify({"ok": True})
@@ -777,7 +809,10 @@ def api_pause(task_id):
     cancel_flags[task_id] = "PAUSED"
     proc = active_processes.get(task_id)
     if proc:
-        proc.terminate()
+        try:
+            proc.terminate()
+        except Exception:
+            pass
     update_task(task_id, status="PAUSED", speed=0, eta=0)
     return jsonify({"ok": True, "status": "PAUSED"})
 
@@ -787,7 +822,15 @@ def api_resume(task_id):
     task = get_task(task_id)
     if not task:
         return jsonify({"error": "Task not found"}), 404
-    update_task(task_id, status="QUEUED", error="")
+    proc = active_processes.get(task_id)
+    if proc:
+        cancel_flags[task_id] = "CANCELLED"
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        time.sleep(0.4)
+    update_task(task_id, status="QUEUED", error="", progress=0, downloaded_bytes=0, speed=0, eta=0)
     threading.Thread(target=run_download, args=(task_id,), daemon=True).start()
     return jsonify({"ok": True, "status": "QUEUED"})
 
@@ -805,7 +848,10 @@ def api_delete(task_id):
         proc = active_processes.get(task_id)
         if proc:
             cancel_flags[task_id] = "CANCELLED"
-            proc.terminate()
+            try:
+                proc.terminate()
+            except Exception:
+                pass
         if del_file and task.get("filepath") and os.path.exists(task["filepath"]):
             try:
                 os.remove(task["filepath"])

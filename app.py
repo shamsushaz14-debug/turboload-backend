@@ -84,7 +84,10 @@ def get_yt_args(url, client=None):
 
 
 def clean_error(err_line):
-    msg = re.sub(r"^ERROR:\s*(\[[^\]]+\]\s*[^:]+:\s*)?", "", (err_line or "").strip())
+    msg = re.sub(r"^(?:ERROR:\s*|\[download\]\s*Got error:\s*)+", "", (err_line or "").strip())
+    msg = re.sub(r"^\[[^\]]+\]\s*[^:]+:\s*", "", msg).strip()
+    if "HTTP Error 500" in msg:
+        return "Source server HTTP 500 — tap ↻ retry or update yt-dlp in Settings"
     return msg[:180] or "Download failed — tap retry"
 
 
@@ -128,7 +131,6 @@ def init_db():
             conn.execute("ALTER TABLE downloads ADD COLUMN uid TEXT DEFAULT ''")
         if "has_thumb" not in cols:
             conn.execute("ALTER TABLE downloads ADD COLUMN has_thumb INTEGER DEFAULT 0")
-        # Clear any zombie tasks left over from a previous server restart
         conn.execute("""
             UPDATE downloads
             SET status='FAILED', speed=0, eta=0, error='Interrupted by server restart — tap retry'
@@ -320,7 +322,7 @@ def probe_video_info(filepath):
 def ensure_android_audio_and_probe(filepath):
     """
     Guarantees Android/Vivo Gallery compatible MP4 + Stereo AAC-LC audio
-    without exhausting Render Free Tier 512MB RAM!
+    without exhausting Render Free Tier 512MB RAM.
     """
     if not filepath or not os.path.exists(filepath):
         return filepath, "", False
@@ -384,7 +386,13 @@ def ensure_android_audio_and_probe(filepath):
     return filepath, res_label, has_audio
 
 
-def build_quality_args(quality, force_audio_muxed=False):
+def build_quality_args(quality, mode="hd"):
+    """
+    mode:
+      - 'hd': Orientation-aware HD DASH + Audio, fallback to progressive with audio
+      - 'progressive': Single muxed MP4 with audio (bypasses Facebook/Meta DASH HTTP 500)
+      - 'ffmpeg': Direct FFmpeg stream downloader fallback (bypasses Python HTTP 500)
+    """
     if quality == "audio":
         return ["-x", "--audio-format", "mp3", "--audio-quality", "0"]
 
@@ -397,44 +405,55 @@ def build_quality_args(quality, force_audio_muxed=False):
     }
     sort_spec = sort_map.get(quality, sort_map["best"])
 
-    if force_audio_muxed:
-        fmt = "b[acodec!=none]/bv*+ba/b"
-    else:
-        fmt = "bv*[acodec=none]+ba[vcodec=none]/bv*+ba/b[acodec!=none]/b"
+    if mode == "progressive":
+        return [
+            "-f", "b[acodec!=none][ext=mp4]/b[acodec!=none]/bv*+ba/b",
+            "-S", sort_spec,
+            "--merge-output-format", "mp4"
+        ]
+
+    if mode == "ffmpeg":
+        return [
+            "-f", "b[acodec!=none][ext=mp4]/b[acodec!=none]/bv*+ba/b",
+            "-S", sort_spec,
+            "--downloader", "ffmpeg",
+            "--merge-output-format", "mp4"
+        ]
 
     return [
-        "-f", fmt,
+        "-f", "bv*[acodec=none]+ba[vcodec=none]/bv*+ba/b[acodec!=none]/b",
         "-S", sort_spec,
         "--merge-output-format", "mp4"
     ]
 
 
-def attempt_ytdlp(task_id, task_uid, url, quality, client=None, force_audio_muxed=False):
-    suffix = "_aud" if force_audio_muxed else ""
-    out_template = os.path.join(DOWNLOAD_DIR, f"%(title).70s [%(id)s_{task_uid[:6]}{suffix}].%(ext)s")
+def attempt_ytdlp(task_id, task_uid, url, quality, client=None, mode="hd"):
+    attempt_tag = uuid.uuid4().hex[:5]
+    out_template = os.path.join(DOWNLOAD_DIR, f"%(title).70s [%(id)s_{task_uid[:6]}_{attempt_tag}].%(ext)s")
     cmd = [
         "yt-dlp",
         "--no-simulate",
         "--progress",
         "--newline",
-        "--continue",
+        "--no-continue",
+        "--no-part",
+        "--force-ipv4",
         "--no-playlist",
         "--no-warnings",
         "--no-mtime",
         "--no-check-certificates",
         "--geo-bypass",
-        "--user-agent", UA_CHROME,
-        "--concurrent-fragments", "2",
-        "--socket-timeout", "15",
-        "--retries", "3",
-        "--fragment-retries", "3",
-        # Safe delimiter <<< with title LAST so '|' in Facebook titles NEVER breaks resolution/thumb!
+        "--concurrent-fragments", "1",
+        "--socket-timeout", "18",
+        "--retries", "4",
+        "--fragment-retries", "4",
+        "--retry-sleep", "http:2",
         "--print", "before_dl:META<<<%(width)sx%(height)s<<<%(thumbnail)s<<<%(title).90s",
         "--progress-template",
         "download:PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s",
         "--print", "after_move:FINAL_PATH<<<%(filepath)s",
         "-o", out_template,
-    ] + get_yt_args(url, client=client) + build_quality_args(quality, force_audio_muxed=force_audio_muxed)
+    ] + get_yt_args(url, client=client) + build_quality_args(quality, mode=mode)
 
     cmd.append(url)
 
@@ -553,7 +572,7 @@ def finalize_completed_task(task_id, task_uid, filepath, quality, res_label):
     fname = os.path.basename(filepath)
     fsize = os.path.getsize(filepath)
     cat = detect_category(fname, quality)
-    clean_title = re.sub(r"\s*\[[^\]]+_[a-f0-9]{6}(?:_aud)?\]$", "", os.path.splitext(fname)[0]).strip() or os.path.splitext(fname)[0]
+    clean_title = re.sub(r"\s*\[[^\]]+_[a-f0-9]{6}(?:_[a-f0-9]{5})?\]$", "", os.path.splitext(fname)[0]).strip() or os.path.splitext(fname)[0]
     patch = {
         "status": "COMPLETED",
         "title": clean_title,
@@ -591,14 +610,15 @@ def run_download(task_id):
         last_err = ""
         clients_to_try = YT_CLIENTS if platform == "YouTube" else [None]
         for client in clients_to_try:
+            # Pass 1: True HD DASH + Audio
             st, fpath, res_label, err, has_audio = attempt_ytdlp(
-                task_id, task_uid, url, quality, client=client, force_audio_muxed=False
+                task_id, task_uid, url, quality, client=client, mode="hd"
             )
             if st == "OK":
                 if quality != "audio" and not has_audio:
-                    update_task(task_id, status="FETCHING", progress=92)
+                    update_task(task_id, status="FETCHING", progress=90)
                     st2, fpath2, res_label2, _, has_audio2 = attempt_ytdlp(
-                        task_id, task_uid, url, quality, client=client, force_audio_muxed=True
+                        task_id, task_uid, url, quality, client=client, mode="progressive"
                     )
                     if st2 == "OK" and has_audio2 and fpath2 and os.path.exists(fpath2):
                         try:
@@ -625,21 +645,24 @@ def run_download(task_id):
 
             last_err = err or last_err
 
-            # Automatic safe fallback for non-YouTube (Facebook/Instagram/etc.) if DASH selector fails
+            # Pass 2 & 3 for non-YouTube (Facebook/Instagram/etc.):
+            # Bypass DASH HTTP 500 via Progressive MP4, then FFmpeg Direct Downloader
             if platform != "YouTube" and quality != "audio":
-                st_fb, fpath_fb, res_fb, err_fb, _ = attempt_ytdlp(
-                    task_id, task_uid, url, quality, client=None, force_audio_muxed=True
-                )
-                if st_fb == "OK":
-                    finalize_completed_task(task_id, task_uid, fpath_fb, quality, res_fb)
-                    return
-                if st_fb == "STOPPED":
-                    if fpath_fb == "PAUSED":
-                        update_task(task_id, status="PAUSED", speed=0, eta=0)
-                    else:
-                        update_task(task_id, status="FAILED", speed=0, eta=0, error="Cancelled by user")
-                    return
-                last_err = err_fb or last_err
+                for fallback_mode in ("progressive", "ffmpeg"):
+                    update_task(task_id, status="FETCHING", progress=0, downloaded_bytes=0, speed=0, eta=0)
+                    st_fb, fpath_fb, res_fb, err_fb, _ = attempt_ytdlp(
+                        task_id, task_uid, url, quality, client=None, mode=fallback_mode
+                    )
+                    if st_fb == "OK":
+                        finalize_completed_task(task_id, task_uid, fpath_fb, quality, res_fb)
+                        return
+                    if st_fb == "STOPPED":
+                        if fpath_fb == "PAUSED":
+                            update_task(task_id, status="PAUSED", speed=0, eta=0)
+                        else:
+                            update_task(task_id, status="FAILED", speed=0, eta=0, error="Cancelled by user")
+                        return
+                    last_err = err_fb or last_err
                 break
 
             if "not a bot" not in (err or "").lower() and "sign in" not in (err or "").lower():
@@ -662,10 +685,10 @@ def run_download(task_id):
 def health():
     return jsonify({
         "status": "ok",
-        "app": "TurboLoad Fast HD Engine v4",
+        "app": "TurboLoad Fast HD Engine v5",
         "pot_server": pot_server_ready,
-        "live_progress_enabled": True,
-        "anti_hang_watchdog": True
+        "ipv4_http500_fix": True,
+        "multi_stage_fallback": True
     })
 
 
